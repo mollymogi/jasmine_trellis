@@ -18,6 +18,32 @@ MAGPIE_CASCADE_CHAIN=(
     ('codex/gpt-6.1-sol','low',22),
 )
 _QUOTA_CACHE={'at':0.0,'low_providers':set()}
+_CASCADE_STATUS_FILE=Path.home()/'Library/Application Support/JasmineCoreV1/local-item6/logs/interpreter-cascade-status.json'
+
+def _cascade_status_path():
+    override=os.environ.get('JASMINE_CASCADE_STATUS_FILE')
+    return Path(override) if override else _CASCADE_STATUS_FILE
+
+def _record_cascade_status(selected_model,chosen_model,attempts,*,event_id=None,phase=None,started_at=None):
+    try:
+        log_path=_cascade_status_path()
+        log_path.parent.mkdir(parents=True,exist_ok=True)
+        now_wall=time.time()
+        now_iso=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime(now_wall))
+        state={
+            'updated_at':now_iso,
+            'selected_model':selected_model,
+            'active_model':chosen_model,
+            'event_id':event_id,
+            'phase':phase or ('completed' if chosen_model else 'failed'),
+            'started_at':started_at or now_iso,
+            'attempts':attempts[-12:],
+        }
+        tmp_path=log_path.with_suffix('.tmp')
+        tmp_path.write_text(json.dumps(state,ensure_ascii=False),encoding='utf-8')
+        os.replace(tmp_path,log_path)
+    except Exception:
+        pass
 # Qualified Grok 1.0.77 native tool inventory. Updates require requalification.
 GROK_SHA256='197c66a63e5ac46e07450b0ca21d141ce665050a412180f185dadfae1c7a5b2a'
 GROK_DENIED_TOOLS='run_terminal_command,read_file,search_replace,list_dir,grep,kill_command_or_subagent,todo_write,get_command_or_subagent_output,scheduler_create,scheduler_delete,scheduler_list,monitor,search_tool,use_tool,update_goal,enter_plan_mode,exit_plan_mode,ask_user_question,send_feedback,image_gen,image_edit,image_to_video,reference_to_video,write,CallMcpTool,GetMcpTools,FetchMcpResource,ListMcpResources'
@@ -231,7 +257,19 @@ def _magpie_extract_cascade(prompt,selected_model,source,max_input_bytes,max_out
     depleted=[t for t in raw_tiers if t[0].split('/',1)[0] in low_provs]
     tiers=healthy+depleted
     last_code='provider_error'
+    attempts=[]
+    event_id=source.get('event_id') if isinstance(source,dict) else None
+    run_started_iso=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime(time.time()))
     for model_id,effort,tier_timeout in tiers:
+        t0=time.monotonic()
+        _record_cascade_status(
+            selected_model,
+            model_id,
+            attempts+[{'model':model_id,'status':'running'}],
+            event_id=event_id,
+            phase='running',
+            started_at=run_started_iso,
+        )
         if model_id.startswith('zcode/'):
             body={
                 'model':model_id,
@@ -275,25 +313,34 @@ def _magpie_extract_cascade(prompt,selected_model,source,max_input_bytes,max_out
                 content=payload['choices'][0]['message']['content']
             if not isinstance(content,str) or not content.strip():
                 last_code='provider_protocol_error'
+                attempts.append({'model':model_id,'status':'failed','code':last_code,'ms':round((time.monotonic()-t0)*1000)})
                 continue
             normalized=_normalize_magpie_payload(content,source)
             if len(normalized.encode('utf-8'))>max_output_bytes:
                 last_code='provider_output_too_large'
+                attempts.append({'model':model_id,'status':'failed','code':last_code,'ms':round((time.monotonic()-t0)*1000)})
                 continue
+            attempts.append({'model':model_id,'status':'ok','ms':round((time.monotonic()-t0)*1000)})
+            _record_cascade_status(selected_model,model_id,attempts,event_id=event_id,phase='completed',started_at=run_started_iso)
             return normalized
         except urllib.error.HTTPError as exc:
             last_code='provider_rate_limited' if exc.code==429 else 'provider_login_required' if exc.code in (401,403) else 'provider_error'
+            attempts.append({'model':model_id,'status':'failed','code':f'{last_code}:{exc.code}','ms':round((time.monotonic()-t0)*1000)})
             continue
         except (TimeoutError,socket.timeout):
             last_code='provider_timeout'
+            attempts.append({'model':model_id,'status':'failed','code':last_code,'ms':round((time.monotonic()-t0)*1000)})
             continue
         except urllib.error.URLError as exc:
             # Magpie not listening is an outage, not a slow answer: the queue waits it out.
             last_code='provider_timeout' if isinstance(exc.reason,(TimeoutError,socket.timeout)) else 'provider_unreachable'
+            attempts.append({'model':model_id,'status':'failed','code':last_code,'ms':round((time.monotonic()-t0)*1000)})
             continue
         except Exception:
             last_code='provider_protocol_error'
+            attempts.append({'model':model_id,'status':'failed','code':last_code,'ms':round((time.monotonic()-t0)*1000)})
             continue
+    _record_cascade_status(selected_model,None,attempts,event_id=event_id,phase='failed',started_at=run_started_iso)
     raise ProviderFailure(last_code)
 
 class LocalCliProvider:

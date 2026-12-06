@@ -87,6 +87,10 @@ def normalize(event: str, native: Any, gemini_home: Path | None = None) -> dict[
         raw_cwd = paths[0]
     else:
         raise ValueError("invalid native identity")
+    if os.environ.get("JASMINE_INTERNAL_INTERPRETER") == "1":
+        return None
+    if Path(raw_cwd).name.startswith("jasmine-agy-interp-"):
+        return None  # internal memory-extractor agy run: never self-ingest
     if event == "PreInvocation" and native.get("invocationNum") != 0:
         return None  # later model calls of the same turn
     if event == "Stop" and native.get("terminationReason") != "NO_TOOL_CALL":
@@ -282,6 +286,9 @@ def main() -> int:
     context = None
     budget = None
     try:
+        if os.environ.get("JASMINE_INTERNAL_INTERPRETER") == "1":
+            print("{}")
+            return 0
         native = json.load(sys.stdin)
         if args.event == "PreInvocation" and isinstance(native, dict) and native.get("invocationNum") != 0:
             print("{}")  # every model call runs this hook; only a turn's first one matters
